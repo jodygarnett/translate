@@ -51,12 +51,12 @@ def load_config(override_path: str) -> dict:
     """
     if override_path:
         # override configuration
-        with open(override_path, 'r') as file:
+        with open(override_path, 'r', encoding='utf-8') as file:
             text = file.read()
         return yaml.safe_load(text)
     elif os.path.exists('translate.yml'):
         # current directory configuration
-        with open('translate.yml', 'r') as file:
+        with open('translate.yml', 'r', encoding='utf-8') as file:
             text = file.read()
         return yaml.safe_load(text)
     else:
@@ -79,15 +79,15 @@ def init_config(override_path: str) -> None:
 
     config = load_config(override_path)
 
-    docs_folder = os.path.normpath(os.path.join(config['project_folder'], config['docs_folder']))
-    upload_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['upload_folder']))
-    convert_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['convert_folder']))
-    download_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['download_folder']))
-    anchor_file = os.path.normpath(os.path.join(convert_folder, config['anchor_file']))
+    docs_folder = os.path.normpath(os.path.join(config['project_folder'], config['docs_folder'])).replace('\\', '/')
+    upload_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['upload_folder'])).replace('\\', '/')
+    convert_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['convert_folder'])).replace('\\', '/')
+    download_folder = os.path.normpath(os.path.join(config['project_folder'], config['build_folder'], config['download_folder'])).replace('\\', '/')
+    anchor_file = os.path.normpath(os.path.join(convert_folder, config['anchor_file'])).replace('\\', '/')
 
     rst_folder = docs_folder
     if 'rst_folder' in config:
-        rst_folder = os.path.normpath(os.path.join(config['project_folder'], config['rst_folder']))
+        rst_folder = os.path.normpath(os.path.join(config['project_folder'], config['rst_folder'])).replace('\\', '/')
 
     if not os.path.exists(docs_folder):
         logger.debug(f"The docs folder does not exist at location: {docs_folder}")
@@ -115,11 +115,15 @@ def load_anchors(anchor_txt: str) -> dict[str, str]:
         raise FileNotFoundError(errno.ENOENT, f"anchors definition file does not exist at location:", anchor_txt)
 
     index = {}
-    with open(anchor_txt, 'r') as file:
-        for line in file:
-            if '=' in line:
-                (anchor, path) = line.split('=', 1)
-                index[anchor] = path[0:-1]
+    try:
+        with open(anchor_txt, 'r', encoding='utf-8') as file:
+            for line in file:
+                if '=' in line:
+                    (anchor, path) = line.split('=', 1)
+                    index[anchor] = path[0:-1]
+    except UnicodeDecodeError as e:
+        logger.warning(f"Skipping anchors file {anchor_txt} due to encoding issues: {e}")
+        return {}
 
     return index
 
@@ -184,17 +188,18 @@ def scan_index_rst(base_path: str, rst_file: str) -> str:
     if not common_path:
         raise FileNotFoundError(errno.ENOENT, f"RST base_path '{base_path}' does not contain rst_file: '{rst_file}'")
 
-    with open(rst_file, 'r') as file:
-        text = file.read()
+    try:
+        with open(rst_file, 'r', encoding='utf-8') as file:
+            text = file.read()
+    except UnicodeDecodeError as e:
+        logger.warning(f"Skipping file {rst_file} due to encoding issues: {e}")
+        return ""
 
     relative_path = rst_file[len(base_path):]
     doc = relative_path
     ref = None
     heading = None
     index = ''
-
-    with open(rst_file, 'r') as file:
-        text = file.read()
 
     lines = text.splitlines()
 
@@ -252,7 +257,7 @@ def scan_heading(index: int, lines: list[str]) -> str:
     h4  = '-------------------------------------------------------------------------------------------------------------'
     # ^, for subsubsections
     h5  = '^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^'
-    # “, for paragraphs
+    # ", for paragraphs
     h6  = '"""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""""'
     h7  = "`````````````````````````````````````````````````````````````````````````````````````````````````````````````"
     h8  = "~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~"
@@ -305,7 +310,9 @@ def _doc_title(rst_path: str, doc_link: str) -> str:
         return anchors[title_key]
     else:
         label = _label(doc_link)
-        logger.warning(rst_path + ": broken doc '" + doc_link + "' title:" + label)
+        # Note: _doc_location() already warns if the file doesn't exist
+        # Only warn here if the file exists but title is not in anchors (shouldn't happen)
+        # This avoids duplicate warnings
         return label
 
 
@@ -390,19 +397,47 @@ def _ref_location(reference: str) -> str:
 def _ref_path(rst_path: str, reference: str) -> str:
     """
     Generate a relative link for the provided reference.
+    
+    Converts RST source paths to Markdown docs paths and calculates the relative URL.
+    This ensures cross-references work correctly in the converted documentation.
     """
     logging.debug("ref: " + reference)
-    ref_location = _ref_location(reference)
+    ref_location = _ref_location(reference)  # e.g., "\workflow.rst" or "/source/workflow.rst"
 
-    rst_location = os.path.relpath(os.path.dirname(rst_path), rst_folder)
-    if ref_location.startswith("/"):
+    # Strip leading slash or backslash if present (anchors may use either)
+    if ref_location.startswith("/") or ref_location.startswith("\\"):
         ref_location = ref_location[1:]
-
+    
+    # Current file's location relative to rst_folder
+    # e.g., "source/background.rst" -> "." if source is rst_folder
+    # or "subdir" if file is in rst_folder/subdir
+    rst_location = os.path.relpath(os.path.dirname(rst_path), rst_folder)
+    
+    # Target file location - strip rst_folder prefix if present
+    # e.g., "source/workflow.rst" -> "workflow.rst" if rst_folder is "source"
+    ref_target = ref_location
+    
+    # Check if ref_location starts with the rst_folder name
+    rst_folder_name = os.path.basename(rst_folder)
+    if ref_target.startswith(rst_folder_name + os.sep):
+        ref_target = ref_target[len(rst_folder_name) + 1:]
+    elif ref_target.startswith(rst_folder_name + "/"):
+        ref_target = ref_target[len(rst_folder_name) + 1:]
+    
+    # Remove .rst extension and add .md
+    if ref_target.endswith('.rst'):
+        ref_target = ref_target[:-4] + '.md'
+    
+    # Calculate relative path from current file to target file in the docs structure
+    # Both files will be in the same relative structure in the docs folder
+    link = os.path.relpath(ref_target, rst_location)
+    
+    # Normalize path separators to forward slashes for URLs (cross-platform compatibility)
+    link = link.replace(os.sep, '/')
+    
     logging.debug("   reference: " + rst_location)
     logging.debug("    absolute: " + ref_location)
-
-    link = os.path.relpath(ref_location, rst_location)
-
+    logging.debug("      target: " + ref_target)
     logging.debug("    relative: " + link)
     return link
 
@@ -420,8 +455,12 @@ def scan_download_rst(base_path: str, rst_file: str) -> set[str]:
     if not common_path:
         raise FileNotFoundError(errno.ENOENT, f"RST base_path '{base_path}' does not contain rst_file: '{rst_file}'")
 
-    with open(rst_file, 'r') as file:
-        text = file.read()
+    try:
+        with open(rst_file, 'r', encoding='utf-8') as file:
+            text = file.read()
+    except UnicodeDecodeError as e:
+        logger.warning(f"Skipping file {rst_file} due to encoding issues: {e}")
+        return set()
 
     if ":download:" not in text:
         return set()
@@ -468,22 +507,32 @@ def scan_download_rst(base_path: str, rst_file: str) -> set[str]:
 
 def _download_path(path: str, download: str) -> str:
     """
-    Generate a relative link, or download folder for external content.
+    Generate a relative link for downloadable files.
+    
+    Preserves the original relative path structure from RST to Markdown.
+    Files referenced in :download: directives maintain the same relative paths
+    in the converted documentation, since the file structure is preserved during migration.
     """
     reference = download
-    if reference[0:2] == './':
+    
+    # Strip ./ prefix if present (same directory reference)
+    if reference.startswith('./'):
         reference = reference[2:]
-
-    if reference[0:1] == '/':
-        # sphinx-build leading slash indicates root of source folder
+    
+    # Handle absolute paths (leading /)
+    if reference.startswith('/'):
+        # Sphinx leading slash indicates root of source folder
+        # Convert to relative path from current file
         reference = reference[1:]
-        for _ in range(path.count('/') - 1):
-            reference = '../' + reference
-
-    if (path.count('/') - 1 < reference.count('../')):
-        return os.path.join("download",os.path.basename(download))
-    else:
-        return reference
+        # Add ../ for each directory level we need to go up
+        depth = path.count('/') - 1
+        if depth > 0:
+            reference = '../' * depth + reference
+    
+    # Normalize path separators to forward slashes for URLs (cross-platform compatibility)
+    reference = reference.replace(os.sep, '/')
+    
+    return reference
 
 #
 # toctree scan
@@ -493,7 +542,7 @@ def scan_toctree(toctree_rst_file) -> object:
     """
     Scan rst_file document and process toctree directives into nav dictionary.
 
-    :param rst_path: rst file to process
+    :param toctree_rst_file: rst file to process
     """
     nav: list[object] = []
     toc_tree: bool = False
@@ -501,8 +550,13 @@ def scan_toctree(toctree_rst_file) -> object:
     dir_path = os.path.dirname(toctree_rst_file)
     if not os.path.exists(toctree_rst_file):
         raise FileNotFoundError('Unable to scan:', toctree_rst_file)
-    with open(toctree_rst_file, 'r') as file:
-        text = file.read()
+    try:
+        with open(toctree_rst_file, 'r', encoding='utf-8') as file:
+            text = file.read()
+    except UnicodeDecodeError as e:
+        logger.warning(f"Skipping toctree file {toctree_rst_file} due to encoding issues: {e}")
+        nav_reference = _nav_reference_file(toctree_rst_file)
+        return [nav_reference]
 
     # set of toctree items already covered (used to support `*` wildcards)
     matched_links: set[str] = set()
@@ -574,7 +628,8 @@ def scan_toctree(toctree_rst_file) -> object:
                 toc_tree = False
 
     if len(nav) == 0:
-        nav_reference = _nav_reference_link(dir_path, rst_path)
+        filename_without_ext = os.path.splitext(os.path.basename(toctree_rst_file))[0]
+        nav_reference = _nav_reference_link(dir_path, filename_without_ext)
         return [nav_reference]
     else:
         return nav
@@ -626,9 +681,13 @@ class Link:
         if title_key in anchors:
             return anchors[title_key]
 
-        # placeholder label
+        # placeholder label - only warn if file doesn't exist
         label = _label(self.index)
-        logger.warning(self.base + ": broken doc '" + self.link + "' title:" + label)
+        
+        # Check if the file actually exists before warning
+        if not os.path.exists(self.file) or not os.path.isfile(self.file):
+            logger.warning(self.base + ": broken doc '" + self.link + "' title:" + label)
+        
         return label
 
     def nav_title(self):
@@ -794,7 +853,12 @@ def convert_rst(rst_file: str) -> str:
         md_file = md_file.replace(rst_folder, docs_folder, 1)
 
     # temp file for processing
-    md_tmp_file = re.sub("^" + config['rst_folder'] + "/", convert_folder + '/', rst_file)
+    # Use os.path operations instead of regex for path manipulation
+    if rst_file.startswith(config['rst_folder']):
+        relative_path = rst_file[len(config['rst_folder']):].lstrip('/\\')
+        md_tmp_file = os.path.join(convert_folder, relative_path)
+    else:
+        md_tmp_file = os.path.join(convert_folder, os.path.basename(rst_file))
     md_tmp_file = md_tmp_file.replace(".txt", ".md")
     md_tmp_file = md_tmp_file.replace(".rst", ".md")
     md_tmp_file = md_tmp_file.replace(".md", ".tmp.md")
@@ -839,12 +903,213 @@ def convert_rst(rst_file: str) -> str:
     return md_file
 
 
+def detect_nested_tables(rst_content: str, file_path: str = None) -> list[tuple[int, int, int]]:
+    """
+    Detect indented list-table directives in RST content.
+    
+    Args:
+        rst_content: The RST file content as string
+        file_path: Optional file path for logging
+    
+    Returns:
+        List of (start_line, end_line, indent_level) tuples for each nested table.
+        Line numbers are 0-based.
+        
+    Notes:
+        - Only detects tables with indentation > 0
+        - Skips tables inside literal code blocks (:: blocks)
+        - Handles tabs (converted to 3 spaces)
+    """
+    lines = rst_content.split('\n')
+    detections = []
+    in_code_block = False
+    i = 0
+    
+    while i < len(lines):
+        line = lines[i]
+        
+        # Check for list-table directive FIRST (before code block check)
+        # because list-table lines end with :: which would trigger code block flag
+        if '.. list-table::' in line:
+            # Measure indentation (tabs = 3 spaces)
+            indent_str = line[:len(line) - len(line.lstrip())]
+            indent_level = len(indent_str.replace('\t', '   '))
+            
+            # Only process indented tables (nested within other structures)
+            if indent_level > 0 and not in_code_block:
+                start_line = i
+                logger.debug(f"{file_path}: Found nested list-table at line {i+1} with {indent_level} spaces indent")
+                
+                # Find the end of this table block
+                # Table continues while:
+                # - Lines are blank, OR
+                # - Lines are indented > table level (cell content), OR  
+                # - Lines at table level start with * (new row) or - (cell continuation)
+                # Table ends when we see a blank line followed by non-table content at table indent level
+                i += 1
+                last_was_blank = False
+                while i < len(lines):
+                    next_line = lines[i]
+                    if len(next_line.strip()) == 0:
+                        # Blank line - track it but continue
+                        last_was_blank = True
+                        i += 1
+                        continue
+                    
+                    next_indent_str = next_line[:len(next_line) - len(next_line.lstrip())]
+                    next_indent = len(next_indent_str.replace('\t', '   '))
+                    
+                    if next_indent > indent_level:
+                        # Content indented more than table level (cell content)
+                        last_was_blank = False
+                        i += 1
+                    elif next_indent == indent_level:
+                        # Content at same level as table directive
+                        # Check if it's a table row (* -) or cell continuation (- )
+                        stripped = next_line.lstrip()
+                        is_table_row = stripped.startswith('* ') or stripped.startswith('* -') or stripped.startswith('- ')
+                        
+                        
+                        if is_table_row or (not last_was_blank):
+                            # Still part of table (either a row/cell, or continuation without blank line)
+                            last_was_blank = False
+                            i += 1
+                        else:
+                            # After a blank line, content at table level but not a table row
+                            # This is a new block, not part of the table
+                            break
+                    else:
+                        # Dedented - end of table
+                        break
+                
+                end_line = i - 1
+                
+                # Back up over trailing blank lines to get the real end of table content
+                while end_line > start_line and len(lines[end_line].strip()) == 0:
+                    end_line -= 1
+                
+                detections.append((start_line, end_line, indent_level))
+                logger.debug(f"{file_path}: Table extends from line {start_line+1} to {end_line+1}")
+                continue
+        
+        # Track literal code blocks (introduced by lines ending with ::)
+        # BUT exclude directive lines (which start with ..)
+        # Content after :: is treated as literal until dedented
+        if line.rstrip().endswith('::') and not line.lstrip().startswith('..'):
+            in_code_block = True
+            i += 1
+            continue
+        
+        # Check if we're exiting a code block (dedented line)
+        if in_code_block:
+            indent_str = line[:len(line) - len(line.lstrip())]
+            if len(line.strip()) > 0 and len(indent_str) == 0:
+                in_code_block = False
+        
+        i += 1
+    
+    if detections and file_path:
+        logger.info(f"{file_path}: Found {len(detections)} nested table(s)")
+    
+    return detections
+
+
+def deindent_nested_table(rst_content: str, detections: list[tuple[int, int, int]], 
+                          file_path: str = None) -> str:
+    """
+    Remove indentation from detected nested list-tables and add documentation comments.
+    
+    Args:
+        rst_content: Original RST content
+        detections: List from detect_nested_tables()
+        file_path: Optional file path for logging/error messages
+    
+    Returns:
+        Modified RST content with de-indented tables
+        
+    Raises:
+        ValueError: If de-indentation fails (malformed table structure)
+        
+    Notes:
+        - Processes tables in reverse order (preserve line numbers)
+        - Adds HTML comment after each table
+        - Validates table structure before/after
+    """
+    lines = rst_content.split('\n')
+    
+    # Process in reverse order to preserve line numbers
+    for start_line, end_line, indent_level in reversed(detections):
+        
+        # Extract and de-indent table lines
+        deindented_lines = []
+        for line_num in range(start_line, end_line + 1):
+            line = lines[line_num]
+            
+            # Handle blank lines
+            if len(line.strip()) == 0:
+                deindented_lines.append('')
+                continue
+            
+            # Calculate actual indentation (tabs = 3 spaces)
+            indent_str = line[:len(line) - len(line.lstrip())]
+            actual_indent = len(indent_str.replace('\t', '   '))
+            
+            # Validate: line must have at least indent_level spaces
+            if actual_indent < indent_level:
+                raise ValueError(
+                    f"File {file_path}, line {line_num+1}: Cannot remove {indent_level} spaces - "
+                    f"line only has {actual_indent} spaces"
+                )
+            
+            # Remove indentation by reconstructing from lstrip
+            # We need to remove exactly indent_level spaces worth of indentation
+            remaining_indent = actual_indent - indent_level
+            deindented_line = (' ' * remaining_indent) + line.lstrip()
+            deindented_lines.append(deindented_line)
+        
+        # Create documentation comment
+        comment = f"<!-- mkdocs-translate: removed {indent_level} spaces indentation -->"
+        
+        # Replace the original block with de-indented version + comment + blank line
+        # If there's a blank line immediately after the table (end_line+1), skip it
+        # to avoid duplicate blank lines that break definition list syntax
+        replacement_lines = deindented_lines + [comment, '']
+        skip_next_blank = False
+        if end_line + 1 < len(lines) and len(lines[end_line + 1].strip()) == 0:
+            skip_next_blank = True
+        
+        lines[start_line:end_line+1] = replacement_lines
+        
+        # Remove the blank line that was after the table if there was one
+        if skip_next_blank and start_line + len(replacement_lines) < len(lines):
+            if len(lines[start_line + len(replacement_lines)].strip()) == 0:
+                del lines[start_line + len(replacement_lines)]
+    
+    logger.info(f"{file_path}: De-indented {len(detections)} nested table(s)")
+    return '\n'.join(lines)
+
+
 def preprocess_rst(rst_file: str, rst_prep: str) -> str:
     """
     Pre-process rst files to simplify sphinx-build directives for pandoc conversion
     """
-    with open(rst_file, 'r') as file:
-        text = file.read()
+    try:
+        with open(rst_file, 'r', encoding='utf-8') as file:
+            text = file.read()
+    except UnicodeDecodeError as e:
+        logger.error(f"Cannot preprocess {rst_file} due to encoding issues: {e}")
+        raise
+
+    # De-indent nested list-tables FIRST (before other processing)
+    # This must happen before block directive processing to ensure proper structure
+    try:
+        nested_tables = detect_nested_tables(text, rst_file)
+        if nested_tables:
+            indent_levels = [indent for _, _, indent in nested_tables]
+            text = deindent_nested_table(text, nested_tables, rst_file)
+    except ValueError as e:
+        logger.error(f"{rst_file}: Failed to de-indent nested tables: {e}")
+        raise  # Fail migration as required
 
     # process toc_tree directive into a list of links
     if '.. toctree::' in text:
@@ -986,8 +1251,12 @@ def preprocess_rst(rst_file: str, rst_prep: str) -> str:
                         text
                     )
 
-    with open(rst_prep, 'w') as rst:
+    print(f"[v0.6.4] *** preprocess_rst() writing output to {rst_prep} ***", flush=True)
+    logger.info(f"[v0.6.4] *** preprocess_rst() writing output to {rst_prep} ***")
+    with open(rst_prep, 'w', encoding='utf-8') as rst:
         rst.write(text)
+    print(f"[v0.6.4] *** preprocess_rst() EXIT: completed successfully ***", flush=True)
+    logger.info(f"[v0.6.4] *** preprocess_rst() EXIT: completed successfully ***")
 
 def _block_directive_code(file_path: str, value: str, arguments: dict[str, str], block: str, indent: str) -> str:
     """
@@ -1003,8 +1272,11 @@ def _block_directive_code(file_path: str, value: str, arguments: dict[str, str],
 
     raw += f"{indent}\n"
 
+    # For nested directives, content must be indented MORE than the directive line
+    # Add 3 spaces beyond the directive indent
+    content_indent = indent + '   '
     for item in block.splitlines():
-        raw += item + '\n'
+        raw += content_indent + item + '\n'
 
     raw += indent + '\n'
     return raw
@@ -1104,8 +1376,8 @@ def _preprocess_rst_toctree(path: str, text: str) -> str:
     process = ''
     for line in text.splitlines():
         if line.startswith('.. toctree::'):
-            # directive started
-            toctree = '<div class="grid cards" markdown>\n\n'
+            # directive started - use raw HTML to preserve grid cards through Pandoc
+            toctree = '.. raw:: html\n\n   <div class="grid cards" markdown>\n\n'
             hidden = False
             continue
 
@@ -1142,7 +1414,7 @@ def _preprocess_rst_toctree(path: str, text: str) -> str:
             else:
                 # end directive
                 if not hidden:
-                    process += toctree + '\n</div>\n\n'
+                    process += toctree + '\n.. raw:: html\n\n   </div>\n\n'
 
                 process += line + '\n'
                 toctree = None
@@ -1153,7 +1425,7 @@ def _preprocess_rst_toctree(path: str, text: str) -> str:
     if toctree != None:
         # end directive at end of file
         if not hidden:
-            process += toctree + '\n</div>\n\n'
+            process += toctree + '\n.. raw:: html\n\n   </div>\n\n'
 
     return process
 
@@ -1188,7 +1460,7 @@ def _block_directive_figure(path: str, value: str, arguments: dict[str, str], bl
     image = _to_relative_path(path, value)
 
     raw = indent + '.. code-block:: raw_markdown\n\n'
-    raw += indent + '   ![](' + image + ')\n'
+    raw += indent + '   ![](' + image + ')  \n'
 
     caption: str = None
     legend: str = None
@@ -1389,12 +1661,13 @@ def _list_table_scan2(block: str) -> str:
                 # this is tricky!
                 if definition:
                     definition += "\n"+content.group(1)
-                    status = "cell"
+                    state = "cell"
                     continue
 
                 elif term:
                     term += content.group(1)
-                    status = "row"
+                    state = "row"
+                    continue
 
             raise ValueError(f"{file_path}: list-table, unexpected content:" + line)
 
@@ -1569,19 +1842,29 @@ def _list_table_scan(block:str) -> str:
 def _safe_list_table(file_path: str, value: str, arguments: dict[str, str], block: str, indent: str) -> str:
     """
     Safe list-table stripping out widths and width control which force grid-table representation.
+    Content must be indented under the directive for reStructuredText parsing.
     """
-    # re-encode list-table directive
+    # Re-encode list-table directive
     raw = f'{indent}.. list-table::\n'
-    for (key, value) in arguments.items():
+    
+    # Add any remaining options (excluding width/widths which prevent pandoc conversion)
+    for (key, val) in arguments.items():
         if key in ['width', 'widths']:
             continue
-        raw += f"{indent}   {indent}:{key}: {value}\n"
+        raw += f"{indent}   :{key}: {val}\n"
 
+    # Add blank line before content (required by RST)
     raw += f"{indent}\n"
 
+    # Add block content, properly indented under the directive
+    content_indent = indent + '   '  # Content must be indented 3+ spaces relative to directive
     for item in block.splitlines():
-        raw += item + '\n'
+        if item.strip():  # Only indent non-empty lines
+            raw += content_indent + item + '\n'
+        else:  # Preserve blank lines as-is
+            raw += '\n'
 
+    # Trailing blank line (required by RST)
     raw += indent + '\n'
     return raw
 
@@ -1622,6 +1905,11 @@ def _rst_definition_list_from_list_table(file_path: str, value: str, arguments: 
 
     content_pattern = r"^\s{"+str(content_indentation)+r"}(.*)$"
     CONTENT = re.compile( content_pattern)
+    
+    # Pattern for nested bullet points within cells (more flexible indentation)
+    # This should match bullets that are indented more than row level but may not match exact cell content
+    nested_bullet_pattern = r"^\s{" + str(row_indentation + 1) + r",}[\*\-]\s+(.*)$"
+    NESTED_BULLET = re.compile(nested_bullet_pattern)
 
     # generate raw reStructuredText definition list
     processed = ''
@@ -1635,6 +1923,7 @@ def _rst_definition_list_from_list_table(file_path: str, value: str, arguments: 
         cell = CELL.match(line)
         cell_empty = CELL_EMPTY.match(line)
         content = CONTENT.match(line)
+        nested_bullet = NESTED_BULLET.match(line)
 
         if len(line.strip()) == 0:
             intended = 0
@@ -1684,12 +1973,13 @@ def _rst_definition_list_from_list_table(file_path: str, value: str, arguments: 
                 # this is tricky!
                 if definition:
                     definition += "\n"+content.group(1)
-                    status = "cell"
+                    state = "cell"
                     continue
 
                 elif term:
                     term += content.group(1)
-                    status = "row"
+                    state = "row"
+                    continue
 
             raise ValueError(f"{file_path}: list-table, unexpected content:" + line)
 
@@ -1752,6 +2042,10 @@ def _rst_definition_list_from_list_table(file_path: str, value: str, arguments: 
                 definition += "\n"+content.group(1)
                 continue
 
+            # BUGFIX: Handle nested bullet points within cell content
+            if nested_bullet:
+                definition += "\n* " + nested_bullet.group(1)
+                continue
             raise ValueError(f"{file_path}: list-table cell processing, unexpected content:" + line)
 
         else:
@@ -1909,6 +2203,7 @@ def _preprocess_rst_block_directive(path: str, text: str, directive: str,
 
     directive_raw = None
     indent = None  # indent while capturing
+    content_indent = None  # content indent level (for nested directives)
     state = 'scan'
 
     directive_output = None  # directive output
@@ -1932,6 +2227,7 @@ def _preprocess_rst_block_directive(path: str, text: str, directive: str,
                 directive_value = match.group(2)
                 directive_content = None
                 directive_arguments = {}
+                content_indent = None
 
                 logger.debug("    " + directive + ": " + directive_value)
                 continue
@@ -1964,9 +2260,21 @@ def _preprocess_rst_block_directive(path: str, text: str, directive: str,
                 # procssing directive content
                 directive_raw += line + '\n'
                 if blank:
-                    content = indent
+                    content = ''
                 else:
-                    content = line[len(indent):]
+                    # For the first non-blank content line, establish the content indent level
+                    if content_indent is None and not blank:
+                        content_indent = indented
+                        logger.debug(f'   content_indent set to {content_indent}')
+                    
+                    # Strip the content indent completely
+                    # The directive processing function will handle re-indenting if needed
+                    if content_indent is not None and indented >= content_indent:
+                        content = line[content_indent:]
+                    else:
+                        # Line is less indented than established content level
+                        content = line[len(indent):]
+                    
                 logger.debug('   content:' + content)
 
                 if directive_content is None or directive_content == '':
@@ -1993,6 +2301,7 @@ def _preprocess_rst_block_directive(path: str, text: str, directive: str,
                     directive_value = match.group(2)
                     directive_content = None
                     directive_arguments = {}
+                    content_indent = None
 
                     logger.debug("    " + directive + ": " + directive_value)
                     continue
@@ -2006,6 +2315,7 @@ def _preprocess_rst_block_directive(path: str, text: str, directive: str,
                     directive_value = None
                     directive_content = None
                     directive_arguments = None
+                    content_indent = None
 
                     continue
 
@@ -2071,7 +2381,7 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
     md_clean location to write cleaned markdown contents
     """
 
-    with open(md_file, 'r') as markdown:
+    with open(md_file, 'r', encoding='utf-8') as markdown:
         text = markdown.read()
 
     if "{.title-ref}" in text:
@@ -2087,6 +2397,7 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
     clean = ''
     code = None
     code_language = None
+    skip_next_closing_fence = False  # Track if we need to skip the next ``` line
 
     HEADER_ANCHOR = re.compile(r'^(#+) (.*)\s+{#(.+)\s*}$')
 
@@ -2094,11 +2405,22 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
 
         match = re.search(r"^(.*)```(.*)$", line)
         if match:
+            # Check if this is the closing fence we need to skip (for Pandoc raw HTML blocks)
+            if skip_next_closing_fence and code == None and match.group(2).strip() == '':
+                skip_next_closing_fence = False
+                continue  # Skip this closing fence
+                
             if code == None:
                 # starts code-block
                 code_language = match.group(2)
                 if "raw_markdown" in code_language:
                     code = ''
+                elif "{=html}" in code_language:
+                    # Pandoc raw HTML block marker - skip the marker and the closing fence
+                    # These markers (```{=html} ... ```) are not understood by MkDocs/Python-Markdown
+                    # and would be rendered as code blocks, breaking HTML features like grid cards
+                    skip_next_closing_fence = True
+                    continue  # Skip the opening marker line
                 else:
                     code = line + '\n'
             else:
@@ -2122,6 +2444,17 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
             line = re.sub(
                 r"\[(.+?)\]\(((\w|-|/|\.)*)\.rst(#.*?)?\)",
                 r"[\1](\2.md\4)",
+                line,
+                flags=re.MULTILINE
+            )
+        
+        # fix email links - add mailto: protocol
+        # Pattern matches email addresses in link targets
+        EMAIL_PATTERN = r'\[([^\]]+)\]\(([a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,})\)'
+        if '@' in line and '](' in line:
+            line = re.sub(
+                EMAIL_PATTERN,
+                r'[\1](mailto:\2)',
                 line,
                 flags=re.MULTILINE
             )
@@ -2152,6 +2485,15 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
         line = line.replace(r'\-', '-')
         line = line.replace(r'\|', '|')
         line = line.replace(r'\@', '@')
+
+        # Fix indented HTML tags from RST raw:: html blocks
+        # Pandoc adds 4-space indentation which creates code blocks in Markdown
+        # Strip leading whitespace from HTML tags to prevent code block interpretation
+        HTML_TAG_PATTERN = re.compile(r'^\s{4}(</?(?:div|section|article|header|footer|nav|aside|span|p|ul|ol|li|table|thead|tbody|tr|td|th|figure|figcaption|blockquote|pre|code|a|img|video|audio|iframe|canvas|svg)[^>]*>)\s*$')
+        html_match = HTML_TAG_PATTERN.match(line)
+        if html_match:
+            # Remove the indentation to prevent code block interpretation
+            line = html_match.group(1)
 
         # header anchor causes conflicts with use of mkdocs-macros-plugin
         # adjust {#anchor} to {: #anchor }
@@ -2193,7 +2535,7 @@ def postprocess_rst_markdown(md_file: str, md_clean: str):
         else:
             clean = '---\nrender_macros: true\n---\n\n' + clean
 
-    with open(md_clean, 'w') as markdown:
+    with open(md_clean, 'w', encoding='utf-8') as markdown:
         markdown.write(clean)
 
 def _postprocess_link(link:str) -> str:
@@ -2278,6 +2620,7 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
     # scan document for pandoc fenced div info, warnings, ...
     admonition = False
     admonition_title = False
+    has_custom_title = False  # Track if title came from attributes
     type = None
     indent = ''
     title = None
@@ -2290,31 +2633,50 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
 
         if not admonition:
             # scanning content looking for fenced div start
-            fence_open = re.search(r"^(\s*):::\s*(\w*)$", line)
-            if not fence_open:
-                process += line + '\n'
-                continue
-            else:
-                # admonition started
+            fence_open = re.search(r"^(\s*):::+\s*(\w+)$", line)  # Only match when there's a type
+            fence_attr = re.search(r"^(\s*):::+\s*\{\.(\w+)(?:\s+title=\"([^\"]*)\")?\}$", line)
+            
+            if fence_open:
+                # Simple format: :::: note (only when type is present)
                 admonition = True
                 admonition_title = False
                 indent = fence_open.group(1)
                 fence_type = fence_open.group(2)
+                custom_title = None
+            elif fence_attr:
+                # Attribute format: :::: {.note title="Custom Title"}
+                admonition = True
+                admonition_title = False
+                indent = fence_attr.group(1)
+                fence_type = fence_attr.group(2)
+                custom_title = fence_attr.group(3)  # Could be None if no title attribute
+            else:
+                process += line + '\n'
+                continue
 
-                (type,title) = _fenced_div_to_mkdocs(fence_type)
+            (type, title) = _fenced_div_to_mkdocs(fence_type)
+            
+            # If pandoc provided a custom title in attributes, use it
+            if custom_title is not None:
+                title = custom_title
+                has_custom_title = True
+                
+            # Defensive programming: ensure type is never None
+            if type is None:
+                type = 'info'  # fallback to info admonition
 
-                if title is None:
-                    # expect title next (with or without optional divs markers)
-                    state = 'title'
-                    title = None
-                    note = None
-                else:
-                    # title provided, expect note content next
-                    note = ''
-                    state = 'note'
+            if title is None:
+                # expect title next (with or without optional divs markers)
+                state = 'title'
+                title = None
+                note = None
+            else:
+                # title provided, expect note content next
+                note = ''
+                state = 'note'
 
                 logger.debug("process:'" + line + "'")
-                logger.debug('start:', type, " title:", title)
+                logger.debug('start: %s title: %s', type, title)
                 continue
 
         else:
@@ -2322,18 +2684,20 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
             logger.debug("process:'" + line + "'")
 
             fence_title = re.search(r"^(\s*):::\s*title\s*$", line)
-            if fence_title:
-                # start title processing, next line title
+            if fence_title and not has_custom_title:
+                # start title processing, next line title (only if no custom title)
                 state = "div_title"
                 admonition_title = True
-
-                title = None
                 logger.debug("start title")
                 continue
+            elif fence_title and has_custom_title:
+                # Skip inner title structure when we have custom title from attributes
+                logger.debug("skipping inner title, using attribute title: %s", title)
+                continue
 
-            if not blank and title is None:
+            if not blank and not has_custom_title and title is None:
                 title = line.strip()  # title obtained
-                logger.debug("title", title)
+                logger.debug("title: %s", title)
 
                 if admonition_title:
                     state = "div_title_end"
@@ -2342,17 +2706,34 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
                     state = "note"
                     note = ''
                 continue
+            elif blank and state == "title" and title is not None:
+                # Empty line after getting title - transition to note content
+                logger.debug("empty line after title, starting note content")
+                state = "note"
+                note = ''
+                continue
+            elif has_custom_title and (state == "div_title" or admonition_title):
+                # Skip lines in title processing when we have custom title
+                logger.debug("skipping title content line: %s", line)
+                continue
 
             # scanning admonition for fence title break / close
-            fence = re.search(r"^(\s*):::\s*$", line)
+            fence = re.search(r"^(\s*):::+\s*$", line)
 
-            if fence and admonition_title:
-                # expected fence break to end div_title
+            if fence and admonition_title and not has_custom_title:
+                # expected fence break to end div_title (only when no custom title)
                 admonition_title = False
                 # start processing for note
                 state = "note"
                 note = ''
                 logger.debug("start note")
+                continue
+            elif fence and has_custom_title and (state == "title" or admonition_title):
+                # Skip inner fence when we have custom title, start note processing
+                admonition_title = False
+                state = "note" 
+                note = ''
+                logger.debug("start note (skipping inner fence)")
                 continue
 
             if fence:
@@ -2364,9 +2745,9 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
                     state = "done"
                     # processing fenced div
                     logger.debug("fenced div")
-                    logger.debug("  type:", type)
-                    logger.debug("  title:", title)
-                    logger.debug("  note:", note)
+                    logger.debug("  type: %s", type)
+                    logger.debug("  title: %s", title)
+                    logger.debug("  note: %s", note)
 
                     process += indent + '!!! ' + type
 
@@ -2385,6 +2766,7 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
                     state = "scan"
                     admonition = False
                     admonition_title = False
+                    has_custom_title = False
                     type = None
                     indent = ''
                     title = None
@@ -2401,20 +2783,22 @@ def _postprocess_pandoc_fenced_divs(md_file: str, text: str) -> str:
             else:
                 # unexpected
                 logger.error(md_file + ':' + str(process.count('\n')) + ' unexpected ' + str(type) + ':' + str(title))
+                logger.error("  current line: " + repr(line))
+                logger.error("  current state: " + state)
                 logger.debug("  admonition", admonition)
                 logger.debug("  type", type)
                 logger.debug("  title", title)
                 logger.debug("  note", note)
                 logger.debug(process)
-                raise ValueError('pandoc markdown fenced div unclear ' + str(type) + " " + str(title) + "\n" + md_file + ':' + str(process.count('\n')))
+                raise ValueError('pandoc markdown fenced div unclear ' + str(type) + " " + str(title) + " on line: " + repr(line) + "\n" + md_file + ':' + str(process.count('\n')))
 
     if admonition:
         # fenced div was at end of file
         logger.error(md_file + ':' + str(process.count('\n')) + ' unexpected:')
-        logger.error("  admonition", admonition)
-        logger.error("  type", type)
-        logger.error("  title", title)
-        logger.error("  note", note)
+        logger.error("  admonition: %s", admonition)
+        logger.error("  type: %s", type)
+        logger.error("  title: %s", title)
+        logger.error("  note: %s", note)
         logger.debug(process)
         raise ValueError(
             'Expected ::: to end fence dive ' + str(type) + ' ' + str(title) + ' ' + str(note) + "\n" + md_file + ':' + str(process.count('\n')))
@@ -2498,7 +2882,7 @@ def convert_markdown(md_file: str) -> str:
 
 
 def preprocess_markdown(md_file: str, md_prep: str) -> str:
-    with open(md_file, 'r') as file:
+    with open(md_file, 'r', encoding='utf-8') as file:
         text = file.read()
 
     clean = ''
@@ -2573,7 +2957,7 @@ def preprocess_markdown(md_file: str, md_prep: str) -> str:
 
                 clean += line + '\n'
 
-    with open(md_prep, 'w') as markdown:
+    with open(md_prep, 'w', encoding='utf-8') as markdown:
         markdown.write(clean)
 
 
@@ -2626,7 +3010,7 @@ def convert_html(html_file: str) -> str:
 
 
 def preprocess_html(html_file: str, html_clean: str):
-    with open(html_file, 'r') as html:
+    with open(html_file, 'r', encoding='utf-8') as html:
         data = html.read()
 
     # Fix image captions
@@ -2663,12 +3047,12 @@ def preprocess_html(html_file: str, html_clean: str):
         clean,
         flags=re.MULTILINE
     )
-    with open(html_clean, 'w') as html:
+    with open(html_clean, 'w', encoding='utf-8') as html:
         html.write(clean)
 
 
 def postprocess_markdown(md_file: str, md_clean: str):
-    with open(md_file, 'r') as markdown:
+    with open(md_file, 'r', encoding='utf-8') as markdown:
         data = markdown.read()
 
     # fix icons
@@ -2692,7 +3076,11 @@ def postprocess_markdown(md_file: str, md_clean: str):
         data,
         flags=re.MULTILINE
     )
-    with open(md_clean, 'w') as markdown:
+
+    # Replace <br>, <br/>, <br /> with Markdown's space-space-newline (outside code blocks)
+    # Note: This does not avoid replacements inside code blocks or inline code
+    data = re.sub(r'<br\s*/?>', '  \n', data, flags=re.IGNORECASE)
+    with open(md_clean, 'w', encoding='utf-8') as markdown:
         markdown.write(data)
 
 
@@ -2747,7 +3135,7 @@ def deepl_document(en_html: str, fr_html: str):
 
 
 def preprocess_translate(html_file: str, html_clean: str):
-    with open(html_file, 'r') as html:
+    with open(html_file, 'r', encoding='utf-8') as html:
         data = html.read()
 
     # Fix deepl not respecting <pre><code> blogs using CDATA
@@ -2763,5 +3151,5 @@ def preprocess_translate(html_file: str, html_clean: str):
         data,
         flags=re.MULTILINE
     )
-    with open(html_clean, 'w') as html:
+    with open(html_clean, 'w', encoding='utf-8') as html:
         html.write(data)

@@ -7,11 +7,15 @@ and deepl for language translation services.
 import logging
 import os
 import shutil
+import errno
 from typing import List
 from typing import Optional
 
 import typer
-from typing_extensions import Annotated
+try:
+    from typing_extensions import Annotated
+except Exception:
+    from typing import Annotated
 
 import mkdocs_translate.translate
 from mkdocs_translate import __app_name__, __version__
@@ -143,7 +147,7 @@ def scan_index( collected: list[str]):
     if not os.path.exists(anchor_dir):
         print("anchors.txt index directory:", anchor_dir)
         os.makedirs(anchor_dir)
-    with open(anchor_path, 'w') as anchor_file:
+    with open(anchor_path, 'w', encoding='utf-8') as anchor_file:
         anchor_file.write(index)
     logger.info("index: "+anchor_path)
 
@@ -161,7 +165,7 @@ def scan_download( collected: list[str] ):
                 download_folder = download_folder.replace(rst_folder, docs_folder, 1)
 
             if download_folder in downloads:
-                downloads[download_folder].extend(download_references)
+                downloads[download_folder].update(download_references)
             else:
                 downloads[download_folder] = download_references
 
@@ -172,12 +176,12 @@ def scan_download( collected: list[str] ):
             os.makedirs(download_folder)
 
         download_txt_file = os.path.join(download_folder,"download.txt")
-        with open(download_txt_file, 'w') as download_file:
+        with open(download_txt_file, 'w', encoding='utf-8') as download_file:
             logging.info("download.txt: "+ download_txt_file)
             text = "\n".join(download_references)
             download_file.write(text)
         download_gitiginore = os.path.join(download_folder,".gitignore")
-        with open(download_gitiginore, 'w') as gitignore:
+        with open(download_gitiginore, 'w', encoding='utf-8') as gitignore:
             text = "*\n!download.txt"
             gitignore.write(text)
 
@@ -286,8 +290,12 @@ def migrate(
         rst_path = [rst_glob]
 
     for rst_file in collect_paths(rst_path, 'rst', True):
-        md_file = convert_rst(rst_file)
-        print(md_file)
+        try:
+            md_file = convert_rst(rst_file)
+            print(md_file)
+        except Exception as e:
+            logger.error(f"Exception in convert_rst for {rst_file}: {type(e).__name__}: {e}")
+            raise
 
 
 @app.command()
@@ -359,3 +367,7 @@ def main(
     and deepl for language translation services.
     """
     return
+
+
+if __name__ == "__main__":
+    app()
